@@ -35,9 +35,14 @@ const ENV_FILE = join(STATE_DIR, '.env')
 try {
   // Token is a credential — lock to owner. No-op on Windows (would need ACLs).
   chmodSync(ENV_FILE, 0o600)
-  for (const line of readFileSync(ENV_FILE, 'utf8').split('\n')) {
+  // Windows PowerShell's Out-File/Set-Content write UTF-8 *with* a BOM and CRLF
+  // endings. Both defeat a strict ^(\w+)=(.*)$ match — the BOM glues onto the
+  // first key and \r onto every value — so the token silently fails to load and
+  // the server exits as though the file were empty.
+  const env = readFileSync(ENV_FILE, 'utf8').replace(/^\uFEFF/, '')
+  for (const line of env.split(/\r?\n/)) {
     const m = line.match(/^(\w+)=(.*)$/)
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2]
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].trim()
   }
 } catch {}
 
@@ -59,7 +64,17 @@ const PID_FILE = join(STATE_DIR, 'bot.pid')
 // session crashed (SIGKILL, terminal closed) its server.ts grandchild can
 // survive as an orphan and hold the slot forever, so every new session sees
 // 409 Conflict. Kill any stale holder before we start polling.
-mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
+// mkdirSync only applies `mode` when it actually creates the directory, so an
+// install whose state dir predates that argument keeps its loose permissions
+// forever. chmod always applies — belt and braces on every entry point.
+function secureDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try {
+    chmodSync(dir, 0o700)
+  } catch {} // no-op on Windows, which would need ACLs
+}
+
+secureDir(STATE_DIR)
 try {
   const stale = parseInt(readFileSync(PID_FILE, 'utf8'), 10)
   if (stale > 1 && stale !== process.pid) {
@@ -375,7 +390,7 @@ function saveTopic(key: string, threadId: number): void {
   try {
     const all = readTopics()
     all[key] = threadId
-    mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
+    secureDir(STATE_DIR)
     const tmp = `${TOPICS_FILE}.tmp`
     writeFileSync(tmp, JSON.stringify(all, null, 2) + '\n', { mode: 0o600 })
     renameSync(tmp, TOPICS_FILE)
@@ -532,7 +547,7 @@ async function startThinking(chat_id: string, access: Access): Promise<void> {
 
 function saveAccess(a: Access): void {
   if (STATIC) return
-  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
+  secureDir(STATE_DIR)
   const tmp = ACCESS_FILE + '.tmp'
   writeFileSync(tmp, JSON.stringify(a, null, 2) + '\n', { mode: 0o600 })
   renameSync(tmp, ACCESS_FILE)
@@ -906,7 +921,7 @@ const mcp = new Server(
     instructions: [
       'The sender reads Telegram, not this session. Anything you want them to see must go through the reply tool — your transcript output never reaches their chat.',
       '',
-      'Messages from Telegram arrive as <channel source="telegram" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached. If the tag has attachment_file_id, call download_attachment with that file_id to fetch the file, then Read the returned path. Reply with the reply tool — pass chat_id back, and set reply_to to the message_id of the message you are answering. Always pass it: you know which message this answer belongs to, and the server can only fall back to guessing, which goes wrong as soon as a second message arrives while you are still working on the first.',
+      'Messages from Telegram arrive as <channel source="telegram" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached. If the tag has attachment_file_id, call download_attachment with that file_id to fetch the file, then Read the returned path. If the tag carries reply_to_message_id, the sender used Telegram\'s quote-reply to point at an earlier message, and reply_to_excerpt shows what they quoted — treat that as the context they mean rather than whatever arrived most recently. Reply with the reply tool — pass chat_id back, and set reply_to to the message_id of the message you are answering. Always pass it: you know which message this answer belongs to, and the server can only fall back to guessing, which goes wrong as soon as a second message arrives while you are still working on the first.',
       '',
       'Always format replies as Markdown — headings, lists, tables, fenced code — never as one wall of plain prose. These messages are read on a phone, so structure is what makes them readable.',
       '',
@@ -1216,8 +1231,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const ext = rawExt.replace(/[^a-zA-Z0-9]/g, '') || 'bin'
         const uniqueId = (file.file_unique_id ?? '').replace(/[^a-zA-Z0-9_-]/g, '') || 'dl'
         const path = join(INBOX_DIR, `${Date.now()}-${uniqueId}.${ext}`)
-        mkdirSync(INBOX_DIR, { recursive: true })
-        writeFileSync(path, buf)
+        secureDir(INBOX_DIR)
+        writeFileSync(path, buf, { mode: 0o600 })
         return { content: [{ type: 'text', text: path }] }
       }
       case 'edit_message': {
@@ -1672,8 +1687,8 @@ bot.on('message:photo', async ctx => {
       const buf = Buffer.from(await res.arrayBuffer())
       const ext = file.file_path.split('.').pop() ?? 'jpg'
       const path = join(INBOX_DIR, `${Date.now()}-${best.file_unique_id}.${ext}`)
-      mkdirSync(INBOX_DIR, { recursive: true })
-      writeFileSync(path, buf)
+      secureDir(INBOX_DIR)
+      writeFileSync(path, buf, { mode: 0o600 })
       return path
     } catch (err) {
       process.stderr.write(`telegram channel: photo download failed: ${err}\n`)
@@ -1777,11 +1792,30 @@ type AttachmentMeta = {
   name?: string
 }
 
-// Filenames and titles are uploader-controlled. They land inside the <channel>
-// notification — delimiter chars would let the uploader break out of the tag
-// or forge a second meta entry.
+// Filenames, titles and quoted excerpts are sender-controlled. They land inside
+// the <channel> notification — delimiter chars would let the sender break out of
+// the tag or forge a second meta entry. Quotes are in the set because meta is
+// rendered as attr="value", so a bare " ends the attribute early.
 function safeName(s: string | undefined): string | undefined {
-  return s?.replace(/[<>\[\]\r\n;]/g, '_')
+  return s?.replace(/["'<>\[\]\r\n;]/g, '_')
+}
+
+// Telegram's quote-reply is how a sender disambiguates between parallel topics,
+// but the linkage never reached the session, so the model attached to whatever
+// was most recent. The excerpt runs through safeName for the same reason
+// filenames do: it is sender-controlled text going inside the <channel> tag.
+const QUOTE_EXCERPT_CHARS = 120
+
+function quotedMeta(ctx: Context): Record<string, string> {
+  const quoted = ctx.message?.reply_to_message
+  if (!quoted) return {}
+  const body = quoted.text ?? quoted.caption ?? ''
+  const excerpt = safeName(body.slice(0, QUOTE_EXCERPT_CHARS))
+  return {
+    reply_to_message_id: String(quoted.message_id),
+    ...(excerpt ? { reply_to_excerpt: excerpt } : {}),
+    ...(quoted.from?.username ? { reply_to_user: safeName(quoted.from.username)! } : {}),
+  }
 }
 
 async function handleInbound(
@@ -1868,6 +1902,7 @@ async function handleInbound(
         user: from.username ?? String(from.id),
         user_id: String(from.id),
         ts: new Date((ctx.message?.date ?? 0) * 1000).toISOString(),
+        ...quotedMeta(ctx),
         ...(imagePath ? { image_path: imagePath } : {}),
         ...(attachment ? {
           attachment_kind: attachment.kind,
