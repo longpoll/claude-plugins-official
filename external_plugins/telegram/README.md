@@ -194,6 +194,19 @@ chat window during a long task.
 
 Set `"streaming": false` in `access.json` to disable the tool.
 
+## Inbound rich messages
+
+Telegram's rich-text editor produces **rich messages**, which carry no `text`
+field. The plugin flattens their blocks back to Markdown — headings, numbered
+and bulleted lists, checkboxes, tables, code blocks, quotes and `<details>` —
+so a message composed with a list or a table arrives intact.
+
+A catch-all handler is registered after the per-type ones, so any message kind
+the plugin doesn't enumerate (polls, locations, contacts, dice, service
+messages, and whatever a later Bot API adds) still reaches the session with a
+description of what arrived, and is logged, instead of being acknowledged and
+dropped in silence.
+
 ## Photos
 
 Inbound photos are downloaded to `~/.claude/channels/telegram/inbox/` and the

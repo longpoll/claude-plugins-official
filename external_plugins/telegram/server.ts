@@ -1549,6 +1549,109 @@ bot.on('stopped_message_generation', ctx => {
   })
 })
 
+// --- Inbound rich messages --------------------------------------------------
+// A Bot API 10.1 rich message carries no `text` field, so `message:text` cannot
+// match it. With only per-type handlers and no catch-all, anything composed in
+// Telegram's rich editor — a numbered list, a table — was acked and dropped in
+// silence. Flatten the blocks back to Markdown so the content reaches Claude.
+
+function richTextToMarkdown(node: unknown): string {
+  if (node == null) return ''
+  if (typeof node === 'string') return node
+  if (Array.isArray(node)) return node.map(richTextToMarkdown).join('')
+  const n = node as Record<string, unknown>
+  const inner = 'text' in n ? richTextToMarkdown(n.text) : ''
+  switch (n.type) {
+    case 'bold': return `**${inner}**`
+    case 'italic': return `*${inner}*`
+    case 'strikethrough': return `~~${inner}~~`
+    case 'spoiler': return `||${inner}||`
+    case 'code': return `\`${inner}\``
+    case 'marked': return `==${inner}==`
+    case 'url': return typeof n.url === 'string' ? `[${inner}](${n.url})` : inner
+    case 'custom_emoji':
+      return typeof n.alternative_text === 'string' ? n.alternative_text : inner
+    default: return inner
+  }
+}
+
+function richBlocksToMarkdown(blocks: unknown): string[] {
+  if (!Array.isArray(blocks)) return []
+  const lines: string[] = []
+  for (const raw of blocks) {
+    if (raw == null || typeof raw !== 'object') continue
+    const b = raw as Record<string, unknown>
+    switch (b.type) {
+      case 'paragraph':
+      case 'footer':
+        lines.push(richTextToMarkdown(b.text))
+        break
+      case 'heading': {
+        const size = typeof b.size === 'number' ? Math.min(6, Math.max(1, b.size)) : 1
+        lines.push(`${'#'.repeat(size)} ${richTextToMarkdown(b.text)}`)
+        break
+      }
+      case 'pre':
+        lines.push(
+          '```' + (typeof b.language === 'string' ? b.language : ''),
+          richTextToMarkdown(b.text),
+          '```',
+        )
+        break
+      case 'divider':
+        lines.push('---')
+        break
+      case 'mathematical_expression':
+        lines.push(`$${richTextToMarkdown(b.text)}$`)
+        break
+      case 'list':
+        for (const item of (b.items as Record<string, unknown>[]) ?? []) {
+          const marker = typeof item.label === 'string' && item.label ? item.label : '-'
+          const box = item.has_checkbox ? (item.is_checked ? '[x] ' : '[ ] ') : ''
+          const body = richBlocksToMarkdown(item.blocks).join(' ').trim()
+          lines.push(`${marker} ${box}${body}`.trim())
+        }
+        break
+      case 'blockquote':
+      case 'expandable_blockquote':
+      case 'pullquote':
+        for (const l of richBlocksToMarkdown(b.blocks)) lines.push(`> ${l}`)
+        if (b.credit) lines.push(`> — ${richTextToMarkdown(b.credit)}`)
+        break
+      case 'table': {
+        const rows = (b.cells as Record<string, unknown>[][]) ?? []
+        rows.forEach((row, i) => {
+          const cells = row.map(c => richTextToMarkdown(c?.text).replace(/\|/g, '\\|'))
+          lines.push(`| ${cells.join(' | ')} |`)
+          if (i === 0 && row.some(c => c?.is_header)) {
+            lines.push(`| ${row.map(() => '---').join(' | ')} |`)
+          }
+        })
+        if (b.caption) lines.push(richTextToMarkdown(b.caption))
+        break
+      }
+      case 'details':
+        lines.push(`<details><summary>${richTextToMarkdown(b.summary)}</summary>`)
+        lines.push(...richBlocksToMarkdown(b.blocks))
+        lines.push('</details>')
+        break
+      default: {
+        // Media and anything a later Bot API adds: keep a visible placeholder
+        // rather than dropping the block without trace.
+        const text = richTextToMarkdown(b.text ?? b.caption ?? b.summary)
+        lines.push(text || `(${String(b.type ?? 'block')})`)
+      }
+    }
+  }
+  return lines
+}
+
+bot.on('message:rich_message', async ctx => {
+  const rich = ctx.message.rich_message as { blocks?: unknown } | undefined
+  const text = richBlocksToMarkdown(rich?.blocks).join('\n').trim()
+  await handleInbound(ctx, text || '(empty rich message)', undefined)
+})
+
 bot.on('message:text', async ctx => {
   await handleInbound(ctx, ctx.message.text, undefined)
 })
@@ -1645,6 +1748,25 @@ bot.on('message:sticker', async ctx => {
     file_id: sticker.file_id,
     size: sticker.file_size,
   })
+})
+
+// Envelope fields every message carries — not what makes it interesting.
+const MESSAGE_ENVELOPE_KEYS = new Set([
+  'message_id', 'message_thread_id', 'from', 'sender_chat', 'chat', 'date',
+  'is_topic_message', 'reply_to_message', 'edit_date', 'has_protected_content',
+  'link_preview_options', 'entities', 'caption_entities', 'business_connection_id',
+])
+
+// Registered last, so it only sees what the handlers above didn't claim (they
+// don't call next()). Without it, any message type the plugin doesn't
+// enumerate — polls, locations, contacts, dice, service messages, and whatever
+// the next Bot API adds — was acked and dropped with nothing logged, which from
+// the sender's side is indistinguishable from being ignored.
+bot.on('message', async ctx => {
+  const kinds = Object.keys(ctx.message).filter(k => !MESSAGE_ENVELOPE_KEYS.has(k))
+  const label = kinds.join(', ') || 'unknown'
+  process.stderr.write(`telegram channel: unhandled message content: ${label}\n`)
+  await handleInbound(ctx, ctx.message.caption ?? `(unsupported message: ${label})`, undefined)
 })
 
 type AttachmentMeta = {
