@@ -145,7 +145,45 @@ chat they were issued for, so a press can't be replayed or fired from
 elsewhere. Only allowlisted senders are accepted, same as chat.
 
 Labels of 16 characters or less pair up two per row; longer ones take a row of
-their own.
+their own. Give every button a `row` number to lay rows out yourself (up to 8
+buttons per row, Telegram's limit).
+
+### One row per question
+
+A message that ends with several separate decisions doesn't fit "one tap
+answers everything". With `"button_mode": "per_row"` each row is its own
+question (max 40 buttons): a tap answers only its row, which collapses to
+`✓ <label>`, while the other rows stay tappable — so the message shows which
+items are settled and which are still open.
+
+```jsonc
+"button_mode": "per_row",
+"buttons": [
+  { "row": 1, "text": "1 go" },   { "row": 1, "text": "1 park" },
+  { "row": 2, "text": "2 go" },   { "row": 2, "text": "2 park" }
+]
+```
+
+Every button needs a `row`. A tap delivers `action`, which defaults to
+`"<row position>: <label>"` so the assistant can tell which item was answered.
+
+### Buttons from outside the session
+
+Only one session can own the bot, but hooks and scripts on the same machine
+often post to the same chat with the bot token directly. Their buttons can use
+the reserved callback data `ext:<id>:<choice>` (`id` and `choice` up to 24 of
+`A-Z a-z 0-9 _ -`, `choice` may also contain `.`):
+
+```jsonc
+{ "text": "Approve", "callback_data": "ext:deploy-42:approve" }
+```
+
+A tap is accepted only from a sender on the global `allowFrom` list, in a chat
+the bot talks in (and, in a group with its own `allowFrom`, from a member of
+that list too) — the same bar as the plugin's own buttons. It arrives in the
+session as `deploy-42: approve` with
+`via="button"`, `button_id` and `button_choice` in the tag, and the keyboard is
+replaced with `✓ <label>` so it can't be answered twice.
 
 ## Topics
 
@@ -202,10 +240,28 @@ and bulleted lists, checkboxes, tables, code blocks, quotes and `<details>` —
 so a message composed with a list or a table arrives intact.
 
 A catch-all handler is registered after the per-type ones, so any message kind
-the plugin doesn't enumerate (polls, locations, contacts, dice, service
-messages, and whatever a later Bot API adds) still reaches the session with a
-description of what arrived, and is logged, instead of being acknowledged and
-dropped in silence.
+the plugin doesn't enumerate (polls, locations, contacts, dice, checklists, and
+whatever a later Bot API adds) still reaches the session instead of being
+acknowledged and dropped in silence. It arrives as a label plus the content
+itself as JSON (capped at 16k characters), so the assistant can act on a poll's
+options or a shared location rather than only learning that something came.
+
+Service messages — joins and leaves, pins, title and photo changes, topic
+edits, video chats — are logged and skipped. They describe something that
+happened to the chat rather than something to answer, and relaying them woke
+the session on every one.
+
+## Replies and quotes
+
+When the sender quote-replies to an earlier message, the tag carries
+`reply_to_message_id`, `reply_to_excerpt` (the start of that message, rich
+messages included) and `reply_to_user`. If they selected part of it,
+`reply_to_quote` holds that exact fragment. All of these are sender-controlled
+and pass through the same filter as filenames before landing in the tag.
+
+Inside a forum topic every message carries a reply pointer back to the topic's
+"topic created" service message. That pointer is ignored: it is neither
+reported as a reply nor, in groups, counted as a mention of the bot.
 
 ## Photos
 

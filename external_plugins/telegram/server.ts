@@ -17,7 +17,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from 'grammy'
-import type { ReactionTypeEmoji } from 'grammy/types'
+import type { InlineKeyboardButton, ReactionTypeEmoji } from 'grammy/types'
 import { randomBytes } from 'crypto'
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, statSync, renameSync, realpathSync, chmodSync } from 'fs'
 import { homedir } from 'os'
@@ -656,8 +656,10 @@ function isMentioned(ctx: Context, extraPatterns?: string[]): boolean {
     }
   }
 
-  // Reply to one of our messages counts as an implicit mention.
-  if (ctx.message?.reply_to_message?.from?.username === botUsername) return true
+  // Reply to one of our messages counts as an implicit mention — but not the
+  // reply_to_message every topic message carries back to the topic's creation.
+  const repliedTo = ctx.message?.reply_to_message
+  if (!isTopicStarter(repliedTo) && repliedTo?.from?.username === botUsername) return true
 
   for (const pat of extraPatterns ?? []) {
     try {
@@ -841,24 +843,102 @@ async function sendRichChunk(
   }
 }
 
-type ButtonSpec = { text?: unknown; action?: unknown; copy?: unknown; url?: unknown }
+type ButtonSpec = { text?: unknown; action?: unknown; copy?: unknown; url?: unknown; row?: unknown }
+
+/**
+ * 'once': the first tap answers the whole message and removes the keyboard.
+ * 'per_row': every row is its own question (a checklist triaged by thumb) — a
+ * tap spends only its row, which turns into "✓ <choice>", and the other rows
+ * stay live, so the message shows which items are answered and which are open.
+ */
+type ButtonMode = 'once' | 'per_row'
 
 const MAX_BUTTONS = 12
-const MAX_PENDING_ACTIONS = 200
+const MAX_GRID_BUTTONS = 40
+/** Telegram rejects an inline keyboard row wider than this. */
+const MAX_BUTTONS_PER_ROW = 8
+const MAX_PENDING_ACTIONS = 500
+
+interface PendingAction {
+  chat_id: string
+  action: string
+  label: string
+  mode: ButtonMode
+  /**
+   * per_row only: every token on this button's row, itself included. Lets a
+   * tap retire its whole row even when no copy of the keyboard is available,
+   * so a sibling can't deliver a second answer to the same question.
+   */
+  rowTokens?: string[]
+}
 
 // callback_data is capped at 64 bytes, so the button carries a token and the
 // action text lives here. Bounded so a long session can't grow it without end.
-const pendingActions = new Map<string, { chat_id: string; action: string }>()
+const pendingActions = new Map<string, PendingAction>()
 
-function registerAction(chat_id: string, action: string): string {
+function registerAction(chat_id: string, action: string, label = action, mode: ButtonMode = 'once'): string {
   if (pendingActions.size >= MAX_PENDING_ACTIONS) {
     // Map preserves insertion order, so the first key is the oldest.
     const oldest = pendingActions.keys().next()
     if (!oldest.done) pendingActions.delete(oldest.value)
   }
   const token = randomBytes(6).toString('hex')
-  pendingActions.set(token, { chat_id, action })
+  pendingActions.set(token, { chat_id, action, label, mode })
   return token
+}
+
+function isButtonMode(v: unknown): v is ButtonMode {
+  return v === 'once' || v === 'per_row'
+}
+
+/** Marks a spent row. Pressing it only says so — it carries no action. */
+const SPENT_CALLBACK = 'spent'
+
+/** Tokens behind every action button in a keyboard. */
+function actionTokensIn(rows: InlineKeyboardButton[][]): string[] {
+  const out: string[] = []
+  for (const row of rows) {
+    for (const b of row) {
+      const m = 'callback_data' in b ? /^act:([0-9a-f]{12})$/.exec(b.callback_data) : null
+      if (m) out.push(m[1])
+    }
+  }
+  return out
+}
+
+/**
+ * Spend the row holding `callbackData`: it collapses to a single "✓ label"
+ * button with no action, every other row is kept as it was. Returns null when
+ * no row holds that button (already spent, or the keyboard moved on).
+ */
+function spendRow(
+  rows: InlineKeyboardButton[][],
+  callbackData: string,
+  label: string,
+): { rows: InlineKeyboardButton[][]; spentTokens: string[] } | null {
+  const idx = rows.findIndex(r => r.some(b => 'callback_data' in b && b.callback_data === callbackData))
+  if (idx < 0) return null
+  const next = rows.map((r, i) =>
+    i === idx ? [{ text: `✓ ${label}`, callback_data: SPENT_CALLBACK }] : r,
+  )
+  return { rows: next, spentTokens: actionTokensIn([rows[idx]]) }
+}
+
+// The latest keyboard of each per-row message, so two quick taps on different
+// rows each build on the other's result. The copy inside a callback is the one
+// Telegram had when the button was pressed, and re-rendering from it would
+// revive a row the first tap had just spent.
+const liveKeyboards = new Map<string, InlineKeyboardButton[][]>()
+const MAX_LIVE_KEYBOARDS = 200
+
+function rememberKeyboard(key: string, rows: InlineKeyboardButton[][]): void {
+  liveKeyboards.delete(key)
+  liveKeyboards.set(key, rows)
+  while (liveKeyboards.size > MAX_LIVE_KEYBOARDS) {
+    const oldest = liveKeyboards.keys().next()
+    if (oldest.done) break
+    liveKeyboards.delete(oldest.value)
+  }
 }
 
 // Only http(s) and tg: links are worth putting behind a button — anything else
@@ -869,19 +949,46 @@ function assertButtonUrl(url: string): void {
   }
 }
 
-function buildKeyboard(chat_id: string, raw: ButtonSpec[]): InlineKeyboard {
-  if (raw.length > MAX_BUTTONS) {
-    throw new Error(`too many buttons: ${raw.length} (max ${MAX_BUTTONS})`)
+function buildKeyboard(chat_id: string, raw: ButtonSpec[], mode: ButtonMode = 'once'): InlineKeyboard {
+  const max = mode === 'per_row' ? MAX_GRID_BUTTONS : MAX_BUTTONS
+  if (raw.length > max) {
+    throw new Error(`too many buttons: ${raw.length} (max ${max}${mode === 'per_row' ? ' in per_row mode' : ''})`)
   }
+  const explicitRows = raw.some(b => b.row != null)
+  for (const b of raw) {
+    if (b.row != null && !(typeof b.row === 'number' && Number.isInteger(b.row) && b.row >= 0)) {
+      throw new Error(`button row must be a non-negative integer, got ${JSON.stringify(b.row)}`)
+    }
+  }
+  if (mode === 'per_row' && raw.some(b => b.row == null)) {
+    throw new Error('per_row buttons each need a row number — one row per question')
+  }
+  // Mixing would leave the row-less buttons with nowhere sensible to go.
+  if (explicitRows && raw.some(b => b.row == null)) {
+    throw new Error('give every button a row, or none of them')
+  }
+  // Row numbers order the rows; their values needn't be contiguous. The
+  // 1-based position is what a per_row action defaults to naming.
+  const rowNumbers = [...new Set(raw.map(b => b.row as number))].sort((a, b) => a - b)
+  // Checked before any token is registered, so a rejected keyboard leaves
+  // nothing behind in the registry.
+  for (const r of rowNumbers) {
+    const n = raw.filter(b => b.row === r).length
+    if (explicitRows && n > MAX_BUTTONS_PER_ROW) {
+      throw new Error(`row ${r} has ${n} buttons (max ${MAX_BUTTONS_PER_ROW} per row)`)
+    }
+  }
+
   const kb = new InlineKeyboard()
   let inRow = 0
   for (const b of raw) {
     const text = typeof b.text === 'string' ? b.text.trim() : ''
     if (!text) throw new Error('every button needs a non-empty text')
-    // Two short buttons per row reads well on a phone; a long label takes its
-    // own row rather than being ellipsised.
+    // With explicit rows everything goes on one line here and is regrouped by
+    // row number below. Otherwise two short buttons per row reads well on a
+    // phone; a long label takes its own row rather than being ellipsised.
     const wide = text.length > 16
-    if (inRow > 0 && (wide || inRow >= 2)) {
+    if (!explicitRows && inRow > 0 && (wide || inRow >= 2)) {
       kb.row()
       inRow = 0
     }
@@ -891,10 +998,33 @@ function buildKeyboard(chat_id: string, raw: ButtonSpec[]): InlineKeyboard {
     } else if (typeof b.copy === 'string') {
       kb.copyText(text, b.copy)
     } else {
-      const action = typeof b.action === 'string' && b.action.trim() ? b.action : text
-      kb.text(text, `act:${registerAction(chat_id, action)}`)
+      // In a grid the same verb repeats down the rows ("go", "park"), so a bare
+      // label would not say which item it answers — name the row by default.
+      const fallback = mode === 'per_row' ? `${rowNumbers.indexOf(b.row as number) + 1}: ${text}` : text
+      const action = typeof b.action === 'string' && b.action.trim() ? b.action : fallback
+      kb.text(text, `act:${registerAction(chat_id, action, text, mode)}`)
     }
     inRow++
+  }
+  if (explicitRows) {
+    // Group by row number, keeping the given order within each row.
+    const grouped = new Map<number, InlineKeyboardButton[]>()
+    const flat = kb.inline_keyboard.flat()
+    raw.forEach((b, i) => {
+      const r = b.row as number
+      grouped.set(r, [...(grouped.get(r) ?? []), flat[i]])
+    })
+    const rows = rowNumbers.map(r => grouped.get(r)!)
+    if (mode === 'per_row') {
+      for (const row of rows) {
+        const tokens = actionTokensIn([row])
+        for (const t of tokens) {
+          const entry = pendingActions.get(t)
+          if (entry) entry.rowTokens = tokens
+        }
+      }
+    }
+    return InlineKeyboard.from(rows)
   }
   return kb
 }
@@ -921,13 +1051,13 @@ const mcp = new Server(
     instructions: [
       'The sender reads Telegram, not this session. Anything you want them to see must go through the reply tool — your transcript output never reaches their chat.',
       '',
-      'Messages from Telegram arrive as <channel source="telegram" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached. If the tag has attachment_file_id, call download_attachment with that file_id to fetch the file, then Read the returned path. If the tag carries reply_to_message_id, the sender used Telegram\'s quote-reply to point at an earlier message, and reply_to_excerpt shows what they quoted — treat that as the context they mean rather than whatever arrived most recently. Reply with the reply tool — pass chat_id back, and set reply_to to the message_id of the message you are answering. Always pass it: you know which message this answer belongs to, and the server can only fall back to guessing, which goes wrong as soon as a second message arrives while you are still working on the first.',
+      'Messages from Telegram arrive as <channel source="telegram" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached. If the tag has attachment_file_id, call download_attachment with that file_id to fetch the file, then Read the returned path. If the tag carries reply_to_message_id, the sender used Telegram\'s quote-reply to point at an earlier message, and reply_to_excerpt shows the start of that message; reply_to_quote, when present, is the exact part they selected — treat that as the context they mean rather than whatever arrived most recently. Reply with the reply tool — pass chat_id back, and set reply_to to the message_id of the message you are answering. Always pass it: you know which message this answer belongs to, and the server can only fall back to guessing, which goes wrong as soon as a second message arrives while you are still working on the first.',
       '',
       'Always format replies as Markdown — headings, lists, tables, fenced code — never as one wall of plain prose. These messages are read on a phone, so structure is what makes them readable.',
       '',
       'Put anything long and skimmable-past — a build log, a full diff, a stack trace, a big file listing — inside a collapsible block: <details><summary>Short label</summary> … </details>. Markdown is still parsed inside it. A 300-line log pasted flat destroys the scroll on a phone; behind a summary it costs one line and the sender opens it only if they need it.',
       '',
-      'Offer buttons on reply whenever the next step is a choice ("Continue", "Show the diff", "Cancel") — tapping beats typing on a phone, and the label comes back to you as a new message. Use a copy button for any command or snippet you would otherwise ask the sender to select by hand.',
+      'Offer buttons on reply whenever the next step is a choice ("Continue", "Show the diff", "Cancel") — tapping beats typing on a phone, and the label comes back to you as a new message. Use a copy button for any command or snippet you would otherwise ask the sender to select by hand. When a message asks several separate questions (a numbered list of decisions), use button_mode "per_row" with one row per item: each tap answers only its row and arrives as its own message, so the sender can triage the whole list with their thumb. A tap arrives with via="button" in the tag.',
       '',
       'Receipt, progress and completion are signalled automatically: the inbound message gets a status reaction, and a "Thinking…" draft with a stop button appears while you work. You do not need to send "working on it" messages. Do call draft with partial text during long tasks to replace the placeholder with real progress, and use react only when you want to add meaning beyond status (e.g. 🎉 or 🤔).',
       '',
@@ -1001,11 +1131,15 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           buttons: {
             type: 'array',
             description:
-              'Tappable buttons under the message — the main way to save the sender typing on a phone. Offer them whenever the next step is a choice ("Continue" / "Show the diff" / "Cancel") or whenever you would otherwise ask them to copy a command. Max 12.',
+              'Tappable buttons under the message — the main way to save the sender typing on a phone. Offer them whenever the next step is a choice ("Continue" / "Show the diff" / "Cancel") or whenever you would otherwise ask them to copy a command. Max 12 (40 with button_mode "per_row").',
             items: {
               type: 'object',
               properties: {
                 text: { type: 'string', description: 'Button label. Keep it under 16 chars so two fit per row.' },
+                row: {
+                  type: 'integer',
+                  description: 'Put this button on the row with this number (rows are ordered by number). Omit on every button for automatic two-per-row layout. Required in button_mode "per_row", where one row = one question.',
+                },
                 action: {
                   type: 'string',
                   description: 'Text delivered back to you as a new incoming message when tapped. Defaults to the label. This is the default button type.',
@@ -1015,6 +1149,12 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
               },
               required: ['text'],
             },
+          },
+          button_mode: {
+            type: 'string',
+            enum: ['once', 'per_row'],
+            description:
+              "'once' (default): the first tap answers the message and removes the keyboard. 'per_row': each row is a separate question, e.g. a numbered list of decisions — a tap answers only its row (it turns into \"✓ <label>\") and the other rows stay tappable, so several taps land on one message. Give every button a row; an action defaults to \"<row position>: <label>\", or set action to name the item yourself.",
           },
           format: {
             type: 'string',
@@ -1139,7 +1279,11 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           : chunk(text, clampLimit(access.textChunkLimit, MAX_CHUNK_LIMIT), access.chunkMode ?? 'length')
 
         const buttonSpecs = (args.buttons as ButtonSpec[] | undefined) ?? []
-        const keyboard = buttonSpecs.length ? buildKeyboard(chat_id, buttonSpecs) : undefined
+        if (args.button_mode != null && !isButtonMode(args.button_mode)) {
+          throw new Error(`button_mode must be "once" or "per_row", got ${JSON.stringify(args.button_mode)}`)
+        }
+        const buttonMode: ButtonMode = isButtonMode(args.button_mode) ? args.button_mode : 'once'
+        const keyboard = buttonSpecs.length ? buildKeyboard(chat_id, buttonSpecs, buttonMode) : undefined
         const thread = await threadFor(chat_id, access)
 
         const sentIds: number[] = []
@@ -1173,6 +1317,11 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           throw new Error(
             `reply failed after ${sentIds.length} of ${chunks.length} chunk(s) sent: ${msg}`,
           )
+        }
+
+        // The keyboard rides on the last text chunk.
+        if (keyboard && buttonMode === 'per_row' && sentIds.length) {
+          rememberKeyboard(`${chat_id}:${sentIds[sentIds.length - 1]}`, keyboard.inline_keyboard)
         }
 
         // Files go as separate messages (Telegram doesn't mix text+file in one
@@ -1242,6 +1391,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const editFormat = resolveFormat(args.format, access)
         const message_id = Number(args.message_id)
         const text = args.text as string
+        // Editing the text drops the inline keyboard, so a per-row copy kept
+        // for this message would only describe buttons that no longer exist.
+        liveKeyboards.delete(`${chat_id}:${message_id}`)
 
         let edited: Awaited<ReturnType<typeof bot.api.editMessageText>>
         try {
@@ -1436,6 +1588,52 @@ bot.command('status', async ctx => {
 // A tapped action button opens a new turn: the action text is relayed as if
 // the sender had typed it. The token is single-use and bound to the chat it
 // was issued for, so a press can't be replayed or fired from another chat.
+/** The keyboard a callback's message carried when the button was pressed. */
+function markupOf(ctx: Context): InlineKeyboardButton[][] | undefined {
+  const msg = ctx.callbackQuery?.message
+  return msg && 'reply_markup' in msg ? msg.reply_markup?.inline_keyboard : undefined
+}
+
+// Relay a press as a new inbound turn, threaded under the message that carried
+// the buttons.
+function deliverButtonPress(
+  ctx: Context,
+  access: Access,
+  content: string,
+  extraMeta: Record<string, string>,
+): void {
+  const chat_id = String(ctx.chat?.id ?? '')
+  const senderId = String(ctx.from?.id ?? '')
+  const msg = ctx.callbackQuery?.message
+  const msgId = msg?.message_id
+  if (msgId != null) pushInbound(chat_id, msgId)
+  // Answer in the topic the buttons live in, same as handleInbound does for
+  // typed messages — otherwise the reply follows the last typed message into
+  // another topic while quoting a message from this one.
+  const thread = msg && 'message_thread_id' in msg ? msg.message_thread_id : undefined
+  if (thread != null) threadOf.set(chat_id, thread)
+  else threadOf.delete(chat_id)
+  void startThinking(chat_id, access)
+
+  mcp.notification({
+    method: 'notifications/claude/channel',
+    params: {
+      content,
+      meta: {
+        chat_id,
+        ...(msgId != null ? { message_id: String(msgId) } : {}),
+        user: ctx.from?.username ?? senderId,
+        user_id: senderId,
+        ts: new Date().toISOString(),
+        via: 'button',
+        ...extraMeta,
+      },
+    },
+  }).catch(err => {
+    process.stderr.write(`telegram channel: failed to deliver button press: ${err}\n`)
+  })
+}
+
 async function handleActionButton(ctx: Context, token: string): Promise<void> {
   const entry = pendingActions.get(token)
   const access = loadAccess()
@@ -1445,32 +1643,123 @@ async function handleActionButton(ctx: Context, token: string): Promise<void> {
     await ctx.answerCallbackQuery({ text: 'No longer available.' }).catch(() => {})
     return
   }
-  pendingActions.delete(token)
-  await ctx.answerCallbackQuery().catch(() => {})
-  // Drop the keyboard so the same choice can't be made twice, and so the chat
-  // history shows the decision as spent.
-  await ctx.editMessageReplyMarkup().catch(() => {})
 
-  // Thread the answer under the message that carried the buttons.
+  // Everything up to the first await runs as one step, so two quick taps can't
+  // both read the keyboard before either has spent its part.
   const msgId = ctx.callbackQuery?.message?.message_id
-  if (msgId != null) pushInbound(chat_id, msgId)
-  void startThinking(chat_id, access)
+  const key = `${chat_id}:${msgId}`
+  const current = liveKeyboards.get(key) ?? markupOf(ctx)
 
-  mcp.notification({
-    method: 'notifications/claude/channel',
-    params: {
-      content: entry.action,
-      meta: {
-        chat_id,
-        ...(msgId != null ? { message_id: String(msgId) } : {}),
-        user: ctx.from?.username ?? senderId,
-        user_id: senderId,
-        ts: new Date().toISOString(),
-      },
-    },
-  }).catch(err => {
-    process.stderr.write(`telegram channel: failed to deliver button press: ${err}\n`)
-  })
+  if (entry.mode === 'per_row' && !current) {
+    // Neither our copy nor Telegram's is available (evicted, or the message is
+    // too old to be returned). Deliver the answer, but leave the keyboard as it
+    // is rather than wiping the rows still waiting for an answer. The whole row
+    // is retired from the token's own record, so its siblings can't answer the
+    // same question a second time.
+    for (const t of entry.rowTokens ?? [token]) pendingActions.delete(t)
+    pendingActions.delete(token)
+    await ctx.answerCallbackQuery().catch(() => {})
+  } else if (entry.mode === 'per_row' && current) {
+    const spent = spendRow(current, `act:${token}`, entry.label)
+    if (!spent) {
+      pendingActions.delete(token)
+      await ctx.answerCallbackQuery({ text: 'Already answered.' }).catch(() => {})
+      return
+    }
+    for (const t of spent.spentTokens) pendingActions.delete(t)
+    rememberKeyboard(key, spent.rows)
+    await ctx.answerCallbackQuery().catch(() => {})
+    // Only this row is answered: show its choice and keep the others live.
+    await ctx.editMessageReplyMarkup({ reply_markup: InlineKeyboard.from(spent.rows) }).catch(() => {})
+  } else {
+    // The whole message is answered — retire every sibling token with it, not
+    // just the one pressed, so the registry doesn't fill with dead buttons.
+    for (const t of current ? actionTokensIn(current) : [token]) pendingActions.delete(t)
+    pendingActions.delete(token)
+    liveKeyboards.delete(key)
+    await ctx.answerCallbackQuery().catch(() => {})
+    // Drop the keyboard so the same choice can't be made twice, and so the chat
+    // history shows the decision as spent.
+    await ctx.editMessageReplyMarkup().catch(() => {})
+  }
+
+  deliverButtonPress(ctx, access, entry.action, {})
+}
+
+// Buttons posted by something other than this server — a Notification hook, a
+// send-only script an orchestrating agent calls — straight through the Bot API
+// with the same token. Their presses reach this poller, but no token was ever
+// issued for them, so `act:` would reject them. A reserved, strictly shaped
+// prefix lets them through. The data is chosen by whoever posted the message,
+// so it is checked like typed text: only a sender the inbound gate would let
+// talk here is accepted, and the press arrives as plain content — never via
+// the permission-reply path.
+const EXT_CALLBACK_RE = /^ext:([A-Za-z0-9_-]{1,24}):([A-Za-z0-9_.-]{1,24})$/
+const answeredExternal = new Set<string>()
+
+function parseExternalCallback(data: string): { id: string; choice: string } | null {
+  const m = EXT_CALLBACK_RE.exec(data)
+  return m ? { id: m[1], choice: m[2] } : null
+}
+
+/**
+ * Same bar as act: and perm: presses — the sender must be on the global
+ * allowlist — and the chat must be one we talk in. In a group that alone isn't
+ * enough: a group's own allowlist, when set, still applies. Requiring the
+ * global allowlist keeps a tap from being worth more than typed text: a group
+ * member who couldn't reach the session without a mention can't via a button.
+ */
+function mayPressButtons(access: Access, chat_id: string, chatType: string | undefined, senderId: string): boolean {
+  if (access.dmPolicy === 'disabled') return false
+  if (!access.allowFrom.includes(senderId)) return false
+  if (chatType === 'private') return chat_id === senderId
+  if (chatType === 'group' || chatType === 'supergroup') {
+    const policy = access.groups[chat_id]
+    if (!policy) return false
+    const groupAllowFrom = policy.allowFrom ?? []
+    return groupAllowFrom.length === 0 || groupAllowFrom.includes(senderId)
+  }
+  return false
+}
+
+async function handleExternalButton(ctx: Context, data: string, id: string, choice: string): Promise<void> {
+  const access = loadAccess()
+  const chat_id = String(ctx.chat?.id ?? '')
+  const senderId = String(ctx.from?.id ?? '')
+  if (!mayPressButtons(access, chat_id, ctx.chat?.type, senderId)) {
+    await ctx.answerCallbackQuery({ text: 'Not authorized.' }).catch(() => {})
+    return
+  }
+  // Telegram delivers callback data even when the button is no longer in the
+  // message's keyboard, so an old press can resurface — after a restart, or
+  // once the in-memory record below has been evicted. Accept a press only when
+  // its button is still in the keyboard the callback carries: once replaced by
+  // the ✓ marker, it is spent for good, with nothing to persist.
+  const pressed = markupOf(ctx)?.flat().find(b => 'callback_data' in b && b.callback_data === data)
+  if (!pressed) {
+    await ctx.answerCallbackQuery({ text: 'No longer available.' }).catch(() => {})
+    return
+  }
+  // A second tap that lands before the keyboard edit still carries the old
+  // keyboard, so also remember which messages were already answered.
+  const msgKey = `${chat_id}:${ctx.callbackQuery?.message?.message_id}`
+  if (answeredExternal.has(msgKey)) {
+    await ctx.answerCallbackQuery({ text: 'Already answered.' }).catch(() => {})
+    return
+  }
+  answeredExternal.add(msgKey)
+  while (answeredExternal.size > MAX_LIVE_KEYBOARDS) {
+    const oldest = answeredExternal.values().next()
+    if (oldest.done) break
+    answeredExternal.delete(oldest.value)
+  }
+  const label = pressed.text
+  await ctx.answerCallbackQuery().catch(() => {})
+  // Replace the keyboard with the outcome so nothing is answered twice.
+  await ctx.editMessageReplyMarkup({
+    reply_markup: InlineKeyboard.from([[{ text: `✓ ${label}`, callback_data: SPENT_CALLBACK }]]),
+  }).catch(() => {})
+  deliverButtonPress(ctx, access, `${id}: ${choice}`, { button_id: id, button_choice: choice })
 }
 
 bot.on('callback_query:data', async ctx => {
@@ -1478,6 +1767,15 @@ bot.on('callback_query:data', async ctx => {
   const act = /^act:([0-9a-f]{12})$/.exec(data)
   if (act) {
     await handleActionButton(ctx, act[1])
+    return
+  }
+  if (data === SPENT_CALLBACK) {
+    await ctx.answerCallbackQuery({ text: 'Already answered.' }).catch(() => {})
+    return
+  }
+  const ext = parseExternalCallback(data)
+  if (ext) {
+    await handleExternalButton(ctx, data, ext.id, ext.choice)
     return
   }
   const m = /^perm:(allow|deny|more):([a-km-z]{5})$/.exec(data)
@@ -1569,6 +1867,15 @@ bot.on('stopped_message_generation', ctx => {
 // match it. With only per-type handlers and no catch-all, anything composed in
 // Telegram's rich editor — a numbered list, a table — was acked and dropped in
 // silence. Flatten the blocks back to Markdown so the content reaches Claude.
+
+/**
+ * The part of a Bot API 10.1 rich message the flattener reads. Blocks stay
+ * unknown on purpose: they come off the network and every field is checked
+ * before use, and an unrecognised block kind still gets a placeholder.
+ */
+interface RichMessage {
+  blocks?: unknown
+}
 
 function richTextToMarkdown(node: unknown): string {
   if (node == null) return ''
@@ -1662,7 +1969,7 @@ function richBlocksToMarkdown(blocks: unknown): string[] {
 }
 
 bot.on('message:rich_message', async ctx => {
-  const rich = ctx.message.rich_message as { blocks?: unknown } | undefined
+  const rich: RichMessage | undefined = ctx.message.rich_message
   const text = richBlocksToMarkdown(rich?.blocks).join('\n').trim()
   await handleInbound(ctx, text || '(empty rich message)', undefined)
 })
@@ -1765,12 +2072,73 @@ bot.on('message:sticker', async ctx => {
   })
 })
 
-// Envelope fields every message carries — not what makes it interesting.
+// Envelope fields every message carries — routing, attribution and rendering
+// hints rather than the content itself.
 const MESSAGE_ENVELOPE_KEYS = new Set([
   'message_id', 'message_thread_id', 'from', 'sender_chat', 'chat', 'date',
   'is_topic_message', 'reply_to_message', 'edit_date', 'has_protected_content',
   'link_preview_options', 'entities', 'caption_entities', 'business_connection_id',
+  'quote', 'external_reply', 'reply_to_story', 'forward_origin', 'is_automatic_forward',
+  'via_bot', 'media_group_id', 'reply_markup', 'author_signature', 'sender_boost_count',
+  'sender_business_bot', 'is_from_offline', 'show_caption_above_media',
+  'has_media_spoiler', 'effect_id', 'caption', 'paid_star_count', 'direct_messages_topic',
+  'sender_tag', 'is_paid_post', 'suggested_post_info', 'reply_to_checklist_task_id',
 ])
+
+// Service messages: membership, pins, title/photo changes, topic edits, video
+// chats, migrations. They describe something that happened to the chat, not
+// something anyone asked — relaying them woke the session on every join, pin
+// or topic rename (and per-project topics generate topic edits of their own).
+const SERVICE_MESSAGE_KEYS = new Set([
+  'new_chat_members', 'left_chat_member', 'new_chat_title', 'new_chat_photo',
+  'delete_chat_photo', 'group_chat_created', 'supergroup_chat_created',
+  'channel_chat_created', 'message_auto_delete_timer_changed', 'migrate_to_chat_id',
+  'migrate_from_chat_id', 'pinned_message', 'forum_topic_created', 'forum_topic_edited',
+  'forum_topic_closed', 'forum_topic_reopened', 'general_forum_topic_hidden',
+  'general_forum_topic_unhidden', 'video_chat_scheduled', 'video_chat_started',
+  'video_chat_ended', 'video_chat_participants_invited', 'chat_background_set',
+  'boost_added', 'users_shared', 'chat_shared', 'write_access_allowed',
+  'proximity_alert_triggered', 'connected_website', 'chat_owner_left',
+  'chat_owner_changed', 'giveaway_created', 'giveaway_completed', 'giveaway_winners',
+  'gift', 'unique_gift', 'successful_payment', 'refunded_payment',
+  'paid_message_price_changed', 'direct_message_price_changed', 'checklist_tasks_done',
+  'checklist_tasks_added', 'suggested_post_approved', 'suggested_post_approval_failed',
+  'suggested_post_declined', 'suggested_post_paid', 'suggested_post_refunded',
+  'gift_upgrade_sent', 'poll_option_added', 'poll_option_deleted', 'community_chat_added',
+  'community_chat_joined', 'community_chat_removed', 'managed_bot_created',
+])
+
+/** Cap on the JSON relayed for a message type the plugin has no handler for. */
+const UNHANDLED_PAYLOAD_CHARS = 16_000
+
+interface UnhandledMessage {
+  /** Content keys, envelope stripped — what the message actually is. */
+  kinds: string[]
+  /** Nothing but service keys: a chat event, not a message to answer. */
+  service: boolean
+  /** What reaches the session: a label plus the content itself as JSON. */
+  text: string
+}
+
+// A label alone ("unsupported message: poll") tells the session something
+// arrived but leaves it unable to act on the poll's options, a shared contact
+// or a location. Pass the content fields through as JSON — they reach the
+// session as message content, after the same gate as any other inbound.
+function describeUnhandled(message: Record<string, unknown>): UnhandledMessage {
+  const kinds = Object.keys(message).filter(k => !MESSAGE_ENVELOPE_KEYS.has(k))
+  // A service message never carries content alongside its event, so one known
+  // service key settles it — an envelope field a later Bot API adds must not
+  // turn a pin back into something that wakes the session.
+  const service = kinds.some(k => SERVICE_MESSAGE_KEYS.has(k))
+  const label = kinds.join(', ') || 'unknown'
+  const payload: Record<string, unknown> = {}
+  for (const k of kinds) payload[k] = message[k]
+  let json = kinds.length ? JSON.stringify(payload) : ''
+  if (json.length > UNHANDLED_PAYLOAD_CHARS) json = `${json.slice(0, UNHANDLED_PAYLOAD_CHARS)}… (truncated)`
+  const caption = typeof message.caption === 'string' ? message.caption : ''
+  const text = [caption, `(unsupported message: ${label})`, json].filter(Boolean).join('\n')
+  return { kinds, service, text }
+}
 
 // Registered last, so it only sees what the handlers above didn't claim (they
 // don't call next()). Without it, any message type the plugin doesn't
@@ -1778,10 +2146,14 @@ const MESSAGE_ENVELOPE_KEYS = new Set([
 // the next Bot API adds — was acked and dropped with nothing logged, which from
 // the sender's side is indistinguishable from being ignored.
 bot.on('message', async ctx => {
-  const kinds = Object.keys(ctx.message).filter(k => !MESSAGE_ENVELOPE_KEYS.has(k))
-  const label = kinds.join(', ') || 'unknown'
+  const unhandled = describeUnhandled(ctx.message as unknown as Record<string, unknown>)
+  const label = unhandled.kinds.join(', ') || 'unknown'
+  if (unhandled.service) {
+    process.stderr.write(`telegram channel: skipped service message: ${label}\n`)
+    return
+  }
   process.stderr.write(`telegram channel: unhandled message content: ${label}\n`)
-  await handleInbound(ctx, ctx.message.caption ?? `(unsupported message: ${label})`, undefined)
+  await handleInbound(ctx, unhandled.text, undefined)
 })
 
 type AttachmentMeta = {
@@ -1806,16 +2178,47 @@ function safeName(s: string | undefined): string | undefined {
 // filenames do: it is sender-controlled text going inside the <channel> tag.
 const QUOTE_EXCERPT_CHARS = 120
 
-function quotedMeta(ctx: Context): Record<string, string> {
-  const quoted = ctx.message?.reply_to_message
-  if (!quoted) return {}
-  const body = quoted.text ?? quoted.caption ?? ''
+/** The slice of an inbound message quotedMeta reads — kept narrow so it can be tested without grammy. */
+interface QuotedSource {
+  reply_to_message?: {
+    message_id: number
+    text?: string
+    caption?: string
+    rich_message?: RichMessage
+    forum_topic_created?: unknown
+    from?: { username?: string }
+  }
+  /** The part of the replied-to message the sender selected (Bot API 7.0+). */
+  quote?: { text?: string }
+}
+
+// Inside a forum topic every message that isn't an explicit reply still
+// carries reply_to_message, pointing at the topic's "topic created" service
+// message. Treating that as a quote-reply made every topic message look like
+// an answer to the topic itself — and, in groups, an implicit mention when the
+// bot had created the topic.
+function isTopicStarter(m: { forum_topic_created?: unknown } | undefined): boolean {
+  return m?.forum_topic_created != null
+}
+
+function quotedMetaOf(message: QuotedSource | undefined): Record<string, string> {
+  const quoted = message?.reply_to_message
+  if (!quoted || isTopicStarter(quoted)) return {}
+  const rich = quoted.rich_message
+  const body = quoted.text ?? quoted.caption
+    ?? (rich ? richBlocksToMarkdown(rich.blocks).join(' ') : '')
   const excerpt = safeName(body.slice(0, QUOTE_EXCERPT_CHARS))
+  const quote = safeName(message?.quote?.text?.slice(0, QUOTE_EXCERPT_CHARS))
   return {
     reply_to_message_id: String(quoted.message_id),
     ...(excerpt ? { reply_to_excerpt: excerpt } : {}),
+    ...(quote ? { reply_to_quote: quote } : {}),
     ...(quoted.from?.username ? { reply_to_user: safeName(quoted.from.username)! } : {}),
   }
+}
+
+function quotedMeta(ctx: Context): Record<string, string> {
+  return quotedMetaOf(ctx.message)
 }
 
 async function handleInbound(
